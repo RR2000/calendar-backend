@@ -1,0 +1,111 @@
+name: CI
+
+# PRs and main: lint, the tests (a real Radicale of the same version as the image, with the plugin of this repo; the
+# fake Zitadel; made-up data only).
+# main: images ghcr.io/rr2000/calendar-backend and ghcr.io/rr2000/calendar-backend-radicale, :sha-<commit> and :main.
+# PRs: both images are built and started together read-only without capabilities, as in production, then checked
+# through the network (a device key, a wrong key, the backend reaching Radicale), not pushed.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: python -m pytest -q
+
+  image:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: tag
+        run: echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name == 'push' }}
+          load: ${{ github.event_name != 'push' }}
+          tags: |
+            ghcr.io/rr2000/calendar-backend:${{ steps.tag.outputs.tag }}
+            ghcr.io/rr2000/calendar-backend:main
+          labels: |
+            org.opencontainers.image.source=https://github.com/RR2000/calendar-backend
+            org.opencontainers.image.description=calendar-backend: the API of calendar.raoulrondinella.dev
+            org.opencontainers.image.licenses=MIT
+          cache-from: type=gha,scope=app
+          cache-to: type=gha,mode=max,scope=app
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: radicale/Dockerfile
+          push: ${{ github.event_name == 'push' }}
+          load: ${{ github.event_name != 'push' }}
+          tags: |
+            ghcr.io/rr2000/calendar-backend-radicale:${{ steps.tag.outputs.tag }}
+            ghcr.io/rr2000/calendar-backend-radicale:main
+          labels: |
+            org.opencontainers.image.source=https://github.com/RR2000/calendar-backend
+            org.opencontainers.image.description=calendar-backend: Radicale (CalDAV) with one app password per device
+            org.opencontainers.image.licenses=MIT
+          cache-from: type=gha,scope=radicale
+          cache-to: type=gha,mode=max,scope=radicale
+      # PRs: the two images as the stack runs them (read-only, no capabilities, data and keys from the host)
+      - if: github.event_name != 'push'
+        name: Smoke test of the images
+        run: |
+          set -eu
+          docker network create cal
+          mkdir -p data keys && chmod 777 data
+          dev=$(openssl rand -hex 20); back=$(openssl rand -hex 24)
+          printf 'raoul iphone %s\nraoul backend %s\n' "$(printf %s "$dev" | sha256sum | cut -c1-64)" \
+            "$(printf %s "$back" | sha256sum | cut -c1-64)" > keys/keys
+          echo '{"client_id":"x","client_secret":"y","project_id":"1","owner_subject":"1"}' > keys/client.json
+          docker run -d --name radicale --network cal --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges:true -p 5232:5232 \
+            -v "$PWD/data:/var/lib/radicale/collections" -v "$PWD/keys:/run/calendar:ro" \
+            ghcr.io/rr2000/calendar-backend-radicale:main
+          docker run -d --name api --network cal --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges:true -p 8080:8080 -v "$PWD/keys/client.json:/run/api/client.json:ro" \
+            -e CALENDAR_OIDC_ISSUER=https://auth.example.invalid -e CALENDAR_OIDC_CLIENT_ID=x \
+            -e CALENDAR_DAV_USER=raoul -e CALENDAR_DAV_KEY="$back" -e CALENDAR_SESSION_KEY="$(openssl rand -hex 24)" \
+            ghcr.io/rr2000/calendar-backend:main
+          for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:8080/api/health && break; sleep 1; done
+          code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+          test "$(code -X OPTIONS http://127.0.0.1:5232/)" = 200
+          test "$(code -X PROPFIND -H 'Depth: 1' -u "raoul:$dev" http://127.0.0.1:5232/raoul/)" = 207
+          test "$(code -X PROPFIND -H 'Depth: 1' -u "raoul:wrong$dev" http://127.0.0.1:5232/raoul/)" = 401
+          curl -s -X PROPFIND -H 'Depth: 1' -u "raoul:$dev" http://127.0.0.1:5232/raoul/ | grep -q '/raoul/personal/'
+          test "$(code http://127.0.0.1:8080/api/health)" = 200
+          test "$(code http://127.0.0.1:8080/api/v1/me)" = 401
+          docker logs radicale 2>&1 | tail -20
+          docker logs api 2>&1 | tail -20
+          # never a key in the logs
+          ! docker logs radicale 2>&1 | grep -q -e "$dev" -e "$back"
+          docker rm -f radicale api

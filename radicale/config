@@ -1,0 +1,36 @@
+# Radicale of calendar.raoulrondinella.dev (image ghcr.io/rr2000/calendar-backend-radicale). Behind the nginx of
+# calendar-app on /dav/ (X-Script-Name: /dav), which is behind swag (TLS). Never published on the host.
+[server]
+hosts = 0.0.0.0:5232
+# a real WSGI server (the built-in one is for local tests only)
+type = cheroot
+max_connections = 20
+# one event or a small import; a phone never sends more
+max_content_length = 10000000
+max_resource_size = 5000000
+timeout = 30
+
+[auth]
+# one app password per device, only their SHA-256 in /run/calendar/keys (calendar_keys.py of this image)
+type = calendar_keys
+realm = calendar.raoulrondinella.dev
+
+[rights]
+# each user reads and writes only below /<user>/
+type = owner_only
+
+[storage]
+filesystem_folder = /var/lib/radicale/collections
+# the first calendar of a new user (also what the web page and the assistant use by default)
+predefined_collections = {"personal": {"tag": "VCALENDAR", "D:displayname": "Personal", "C:supported-calendar-component-set": "VEVENT", "ICAL:calendar-color": "#7E0681FF"}}
+
+[sharing]
+type = none
+
+[web]
+# no web interface of Radicale: the pages are calendar-app, behind the single login
+type = none
+
+[logging]
+level = info
+mask_passwords = True

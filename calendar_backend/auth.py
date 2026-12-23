@@ -2,12 +2,12 @@
 
 - /auth/login: starts the authorization code flow with PKCE. State, nonce and verifier travel in a signed cookie
   (10 minutes, HttpOnly, path /auth/), so the backend needs no database.
-- /auth/callback: the person must have a verified e-mail and be the owner of the calendar (owner_subject of the API
-  application's file, the same identity the tokens are checked against); anybody else goes back to /?login=not-allowed
-  without a session.
+- /auth/callback: the person must have a verified e-mail and be a person of the calendar: the owner (owner_subject of the
+  API application's file, the same identity the tokens are checked against) or one of CALENDAR_PEOPLE; anybody else
+  goes back to /?login=not-allowed without a session.
 - The session is a signed cookie (HttpOnly, Secure, SameSite=Lax) with the Zitadel subject, name, e-mail and the ID
-  token for the logout; rolling, SESSION_DAYS from the last visit. Every request checks again that the subject is still
-  the owner. A new CALENDAR_SESSION_KEY on the host ends every session at once.
+  token for the logout; rolling, SESSION_DAYS from the last visit. Every request maps the subject again to its CalDAV
+  user (g.user): somebody removed from the calendar is out at the next request. A new CALENDAR_SESSION_KEY on the host ends every session at once.
 """
 import secrets
 import time
@@ -68,17 +68,16 @@ def callback():
     except oidc.OidcError as e:
         current_app.logger.warning("callback: %s", e)
         return _back("/?login=failed")
-    owner = tokens.owner(cfg)
-    if not owner:
+    if not tokens.owner(cfg):
         current_app.logger.warning("callback: no owner_subject (the API application's file is missing)")
         return _back("/?login=unavailable")
-    if not person["email_verified"] or person["sub"] != owner:
-        current_app.logger.info("callback: not the owner of this calendar, refused")
+    if not person["email_verified"] or not tokens.person(cfg, person["sub"]):
+        current_app.logger.info("callback: not a person of this calendar, refused")
         return _back("/?login=not-allowed")
     resp = _back(saved.get("next") or "/")
     _set_session(resp, {"sub": person["sub"], "name": person["name"], "email": person["email"], "idt": id_token,
                         "t": int(time.time())})
-    current_app.logger.info("callback: the owner signed in")
+    current_app.logger.info("callback: %s signed in", tokens.person(cfg, person["sub"]))
     return resp
 
 
@@ -115,14 +114,16 @@ def _read_session():
 
 
 def load_session():
-    """Before each API request: g.session = the owner's session (or None); renewed after 12 hours."""
-    g.session = None
+    """Before each API request: g.session and g.user (the CalDAV user of the person signed in), or None; the cookie is
+    renewed after 12 hours."""
+    g.session, g.user = None, None
     data = _read_session()
     if not data:
         return
-    if data["sub"] != tokens.owner(_cfg()):
-        return  # no longer the owner (or the API file is gone): the session is ignored
-    g.session = data
+    user = tokens.person(_cfg(), data["sub"])
+    if not user or not tokens.owner(_cfg()):
+        return  # no longer a person of the calendar (or the API file is gone): the session is ignored
+    g.session, g.user = data, user
     if time.time() - int(data.get("t") or 0) > RENEW_SECONDS:
         g.renew = dict(data, t=int(time.time()))
 

@@ -1,8 +1,9 @@
 """A small CalDAV client for the Radicale of the stack (http://radicale:5232, never through the internet).
 
-The backend signs in as the owner's CalDAV user with a key of its own (device "backend" in the keys file of Radicale),
-so Radicale's rights (owner only) still hold: it only ever reaches /<user>/. Calendars are the collections right below
-/<user>/ that hold events (VEVENT); their id is the last segment of the path. Items are addressed by their file name
+The backend signs in as the CalDAV user of the person it acts for, with a key of its own (device "backend" in the keys
+file of Radicale), so Radicale's rights (radicale/rights) still hold: it reaches only /<user>/ and the shared calendar,
+mapped into the home as /<user>/famiglia/. Calendars are the collections right below /<user>/ that hold events
+(VEVENT); their id is the last segment of the path. Items are addressed by their file name
 in the collection (Apple uses <UUID>.ics). Every write uses the ETag (If-Match, or If-None-Match: * for a new file),
 so a change made meanwhile on the phone is never overwritten.
 """

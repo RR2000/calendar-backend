@@ -16,8 +16,9 @@ type = calendar_keys
 realm = calendar.raoulrondinella.dev
 
 [rights]
-# each user reads and writes only below /<user>/
-type = owner_only
+# each person reads and writes only below /<user>/, plus the shared calendar /famiglia/famiglia/ (radicale/rights)
+type = from_file
+file = /etc/radicale/rights
 
 [storage]
 filesystem_folder = /var/lib/radicale/collections
@@ -25,7 +26,12 @@ filesystem_folder = /var/lib/radicale/collections
 predefined_collections = {"personal": {"tag": "VCALENDAR", "D:displayname": "Personal", "C:supported-calendar-component-set": "VEVENT", "ICAL:calendar-color": "#7E0681FF"}}
 
 [sharing]
-type = none
+# the shared calendar also appears in every person's home as /<user>/famiglia/ (so a phone finds it by itself): one
+# "map" row per person in /run/calendar/sharing.csv, written by the deploy of ferraglia (read once at the start; the
+# deploy restarts Radicale when it changes). Nobody may create shares from a client.
+type = csv
+collection_by_map = True
+database_path = /run/calendar/sharing.csv
 
 [web]
 # no web interface of Radicale: the pages are calendar-app, behind the single login

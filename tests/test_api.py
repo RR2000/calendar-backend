@@ -1,4 +1,4 @@
-"""The API end to end against a real Radicale and the fake Zitadel: sign-in of the owner only, events read in a range
+"""The API end to end against a real Radicale and the fake Zitadel: sign-in of the people of the calendar only, events read in a range
 (time zone, all-day, recurrences expanded), created, changed with the ETag, deleted; CSRF; tokens and their roles."""
 import base64
 import json
@@ -49,7 +49,7 @@ def test_health_and_signed_out(client):
     assert r.status_code == 401 and r.json["error"] == "unauthorized"
 
 
-def test_signin_owner_only(client, idp):
+def test_signin_people_only(client, idp):
     assert signin(client, idp, sub=OTHER) == "/?login=not-allowed"
     assert client.get("/api/v1/me").status_code == 401
     assert signin(client, idp, verified=False) == "/?login=not-allowed"
@@ -91,7 +91,8 @@ def test_logout(client, idp):
 def test_calendars_default(client, idp):
     signin(client, idp)
     cals = client.get("/api/v1/calendars").json["calendars"]
-    assert cals == [{"id": "personal", "name": "Personal", "color": "#7E0681", "default": True}]
+    assert cals == [{"id": "personal", "name": "Personal", "color": "#7E0681", "default": True, "shared": False},
+                    {"id": "famiglia", "name": "Famiglia", "color": "#2E7D32", "default": False, "shared": True}]
 
 
 def test_create_list_change_delete(client, idp, dav):

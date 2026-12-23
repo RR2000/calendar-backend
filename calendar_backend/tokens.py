@@ -1,8 +1,9 @@
 """Bearer tokens of Zitadel (the assistant of ai., scripts): the same checks as the other apps of the house (ferraglia
 docs/api-access.md). Introspection with the API application's client (Basic), cached 60 s by the SHA-256 of the token
 (never the token). Required: active, iss = issuer, aud contains the project id of "api", one of the roles below. The
-calendar belongs to one person: the token's user (or the user it acts for, metadata acts_for) must be the owner,
-owner_subject of the API application's file, otherwise 403 NOT_OWNER.
+token acts for one person: its user (or the user it acts for, metadata acts_for) must be the owner (owner_subject of
+the API application's file) or one of CALENDAR_PEOPLE, otherwise 403 NOT_OWNER. It then reaches only that person's own
+calendars and the shared one (Famiglia), never another person's.
 
 Roles (project "api" of Zitadel):
 - api.read: GET and HEAD only;
@@ -19,6 +20,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from .config import parse_people
 
 ROLES = {"api.read", "api.write", "calendar.write"}
 CACHE_SECONDS = 60
@@ -47,6 +50,16 @@ def api_client(cfg):
 def owner(cfg):
     """The Zitadel user id whose calendar this is ("" when the API application's file is missing)."""
     return str((api_client(cfg) or {}).get("owner_subject") or "").strip()
+
+
+def person(cfg, sub):
+    """The CalDAV user of a Zitadel user id: the owner's (CALENDAR_DAV_USER), one of CALENDAR_PEOPLE, or None."""
+    sub = str(sub or "").strip()
+    if not sub:
+        return None
+    if sub == owner(cfg):
+        return cfg["DAV_USER"]
+    return parse_people(cfg["PEOPLE"]).get(sub)
 
 
 def introspect(cfg, token):
@@ -80,7 +93,7 @@ def introspect(cfg, token):
 
 
 def principal(cfg, authorization):
-    """{"sub", "acts_for", "roles"} of a good token of the owner; AuthError otherwise."""
+    """{"sub", "acts_for", "roles", "user"} of a good token of a person of the calendar; AuthError otherwise."""
     auth = authorization or ""
     if not auth.lower().startswith("bearer ") or len(auth) > 4096:
         raise AuthError(401, "unauthorized")
@@ -107,8 +120,8 @@ def principal(cfg, authorization):
         except ValueError:
             acts_for = "?"
     who = {"sub": str(data.get("sub", "?")), "acts_for": acts_for, "roles": roles}
-    want = str(client.get("owner_subject") or "").strip()
-    if not want or (acts_for or who["sub"]) != want:
+    who["user"] = person(cfg, acts_for or who["sub"])
+    if not who["user"]:
         raise AuthError(403, "NOT_OWNER")
     return who
 

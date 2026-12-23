@@ -1,9 +1,12 @@
 """calendar-backend: the JSON API of calendar.raoulrondinella.dev on top of Radicale (CalDAV).
 
 Who reaches it (README, "Who signs in how"):
-- the web page (calendar-app) with the session cookie of the owner (auth.py);
-- the assistant of ai. and scripts with a Zitadel token of the owner (tokens.py: introspection, roles);
-- the phone and the Mac never come here: they speak CalDAV to Radicale directly, with their own app password.
+- the web page (calendar-app) with the session cookie of a person of the calendar (auth.py);
+- the assistant of ai. and scripts with a Zitadel token of a person (tokens.py: introspection, roles);
+- the phones and the Macs never come here: they speak CalDAV to Radicale directly, with their own app password.
+
+Every request acts for one person (g.user, a CalDAV user): the backend signs in to Radicale as that user, so it sees
+exactly what the person's phone sees: their own calendars and the shared one (Famiglia), never another person's.
 """
 import time
 
@@ -12,6 +15,8 @@ from flask import Flask, g, jsonify, request
 from . import auth, dav, events, tokens
 from . import config as config_mod
 
+FAMILY = config_mod.FAMILY_CALENDAR
+
 
 class ApiError(Exception):
     def __init__(self, status, code, message, field=None):
@@ -19,7 +24,7 @@ class ApiError(Exception):
         self.status, self.code, self.message, self.field = status, code, message, field
 
 
-def create_app(cfg=None, client=None):
+def create_app(cfg=None):
     cfg = cfg or config_mod.load()
     config_mod.check(cfg)
     tz = events.zone(cfg["TIMEZONE"])
@@ -27,12 +32,19 @@ def create_app(cfg=None, client=None):
     app.config["CALENDAR"] = cfg
     app.config["MAX_CONTENT_LENGTH"] = 32 * 1024
     app.json.ensure_ascii = False
-    radicale = client or dav.Dav(cfg["DAV_URL"], cfg["DAV_USER"], cfg["DAV_KEY"])
+    clients = {}
+    family = {"ready": False}
     log = app.logger
+
+    def dav_for(user):
+        """The CalDAV client of one user (the backend's key works for every user, device "backend")."""
+        if user not in clients:
+            clients[user] = dav.Dav(cfg["DAV_URL"], user, cfg["DAV_KEY"])
+        return clients[user]
 
     @app.before_request
     def before():
-        g.t0, g.who, g.session, g.count = time.monotonic(), None, None, None
+        g.t0, g.who, g.session, g.count, g.user = time.monotonic(), None, None, None, None
         p = request.path
         if not p.startswith(("/api/v1/", "/auth/logout")):
             return None
@@ -46,7 +58,7 @@ def create_app(cfg=None, client=None):
             if not tokens.allowed(who["roles"], request.method, p):
                 code = "API_READ_ONLY" if "api.read" in who["roles"] else "API_NO_ROLE"
                 return jsonify({"error": code, "message": "This token may not do that."}), 403
-            g.who = {"kind": "token", "roles": sorted(who["roles"])}
+            g.who, g.user = {"kind": "token", "roles": sorted(who["roles"])}, who["user"]
             return None
         auth.load_session()
         if request.method not in ("GET", "HEAD"):
@@ -69,10 +81,12 @@ def create_app(cfg=None, client=None):
             resp.headers["Cache-Control"] = "no-store"
         resp.headers["X-Content-Type-Options"] = "nosniff"
         if request.path.startswith("/api/v1/"):
-            # one line per API call: who (session or token), method, route, outcome, how many events; never contents,
-            # never a token
+            # one line per API call: who (session or token, and the CalDAV user), method, route, outcome, how many
+            # events; never contents, never a token
             route = request.url_rule.rule if request.url_rule else "?"
             kind = (g.who or {}).get("kind", "-")
+            if g.get("user"):
+                kind += ":" + g.user
             log.info("api %s %s %s %s%s %d ms", kind, request.method, route, resp.status_code,
                      f" {g.count} events" if g.count is not None else "", (time.monotonic() - g.t0) * 1000)
         return resp
@@ -109,7 +123,7 @@ def create_app(cfg=None, client=None):
 
     @app.get("/api/health")
     def health():
-        ok = radicale.ping()
+        ok = dav_for(cfg["DAV_USER"]).ping()
         return jsonify({"ok": ok}), 200 if ok else 503
 
     app.get("/auth/login")(auth.login)
@@ -119,16 +133,31 @@ def create_app(cfg=None, client=None):
     @app.get("/api/v1/me")
     def me():
         s = g.session or {}
-        return jsonify({"user": cfg["DAV_USER"], "name": s.get("name"), "email": s.get("email"),
-                        "davUrl": cfg["DAV_PUBLIC_URL"], "davUser": cfg["DAV_USER"], "timezone": cfg["TIMEZONE"],
+        return jsonify({"user": g.user, "name": s.get("name"), "email": s.get("email"),
+                        "davUrl": cfg["DAV_PUBLIC_URL"], "davUser": g.user, "timezone": cfg["TIMEZONE"],
                         "envLabel": cfg["ENV_LABEL"]})
 
+    def ensure_family():
+        """The shared calendar /famiglia/famiglia/, made once by the backend as the user famiglia (radicale/rights)."""
+        if family["ready"] or not cfg["FAMILY_NAME"]:
+            return False
+        dav_for(config_mod.FAMILY_USER).make_calendar(FAMILY, cfg["FAMILY_NAME"], color="#2E7D32FF")
+        family["ready"] = True
+        return True
+
     def calendars():
+        """The person's own event calendars (the default first) and then the shared one, when the deploy maps it into
+        their home (sharing.csv); never anybody else's."""
+        radicale = dav_for(g.user)
         cals = radicale.calendars()
-        if not cals:
-            # a principal without any event calendar (made before, or emptied on the phone): the default comes back
+        if not any(c["id"] != FAMILY for c in cals):
+            # a principal without any event calendar (new person, or emptied on the phone): the default comes back
             radicale.make_calendar("personal", "Personal")
             cals = radicale.calendars()
+        if cfg["FAMILY_NAME"] and not any(c["id"] == FAMILY for c in cals) and ensure_family():
+            cals = radicale.calendars()
+        cals = [dict(c, shared=c["id"] == FAMILY) for c in cals]
+        cals.sort(key=lambda c: c["shared"])
         return cals
 
     @app.get("/api/v1/calendars")
@@ -147,6 +176,7 @@ def create_app(cfg=None, client=None):
     def list_events():
         start, end = events.parse_range(request.args, tz)
         cals = calendars()
+        radicale = dav_for(g.user)
         wanted = request.args.get("calendar")
         ids = [calendar_id(wanted, cals)] if wanted else [c["id"] for c in cals]
         found = []
@@ -180,6 +210,7 @@ def create_app(cfg=None, client=None):
         b = body()
         cals = calendars()
         cid = calendar_id(b.get("calendar"), cals)
+        radicale = dav_for(g.user)
         f = events.parse_fields(b, tz)
         name, ics = events.new_item(f, cfg["TIMEZONE"])
         etag = radicale.put(cid, name, ics)
@@ -193,6 +224,7 @@ def create_app(cfg=None, client=None):
         b = body()
         if not isinstance(b.get("etag"), str) or not b["etag"]:
             raise ApiError(400, "invalid", "The etag of the event is required.", field="etag")
+        radicale = dav_for(g.user)
         etag, ics = radicale.get(cid, name)
         if etag != b["etag"]:
             raise dav.Conflict()
@@ -209,7 +241,7 @@ def create_app(cfg=None, client=None):
         etag = request.args.get("etag") or ""
         if not etag:
             raise ApiError(400, "invalid", "The etag of the event is required.", field="etag")
-        radicale.delete(cid, name, etag)
+        dav_for(g.user).delete(cid, name, etag)
         g.count = 1
         return "", 204
 

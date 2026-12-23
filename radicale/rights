@@ -1,0 +1,27 @@
+# Rights of Radicale (type from_file, first matching section wins). README, "People and the family calendar".
+# Every person has a CalDAV user of their own (lowercase, e.g. raoul); the backend signs in as that same user with
+# its own key (device "backend"), so these rules hold for the web page and the assistant too.
+
+# each person: everything below /<user>/ (the user "famiglia", which only the backend uses, owns /famiglia/)
+[owner]
+user: .+
+collection: {user}(/.*)?
+permissions: RrWw
+
+# the shared calendar: every person reads and writes its events, nobody else may delete it or add calendars there.
+# Phones and Macs find it in their own home as /<user>/famiglia/ (a "map" share of Radicale, sharing.csv).
+[family-calendar]
+user: .+
+collection: famiglia/famiglia(/.*)?
+permissions: rw
+
+[family-principal]
+user: .+
+collection: famiglia
+permissions: R
+
+# the root, to find one's own principal (Radicale lists only what the user may see)
+[root]
+user: .+
+collection:
+permissions: R

@@ -4,8 +4,31 @@ import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
+USER = re.compile(r"[a-z][a-z0-9-]{0,31}")
+# the CalDAV user that owns the shared calendar (/famiglia/famiglia/): only the backend signs in as it
+FAMILY_USER = "famiglia"
+FAMILY_CALENDAR = "famiglia"
+RESERVED = {FAMILY_USER, "calendar-backend", "backend", "admin", "root"}
+
+
 class ConfigError(Exception):
     pass
+
+
+def parse_people(raw):
+    """'<dav-user>=<zitadel-user-id>,...' -> {zitadel-user-id: dav-user}; ConfigError when malformed."""
+    out, users = {}, set()
+    for pair in filter(None, (p.strip() for p in (raw or "").split(","))):
+        user, _, sub = pair.partition("=")
+        if not USER.fullmatch(user) or not sub.isdigit() or len(sub) > 32:
+            raise ConfigError("CALENDAR_PEOPLE: <dav-user>=<zitadel user id>[,...] (dav-user lowercase, id digits)")
+        if user in RESERVED:
+            raise ConfigError(f"CALENDAR_PEOPLE: {user} is a reserved name")
+        if user in users or sub in out:
+            raise ConfigError("CALENDAR_PEOPLE: the same user or the same id twice")
+        out[sub] = user
+        users.add(user)
+    return out
 
 
 def load(env=None):
@@ -28,6 +51,12 @@ def load(env=None):
         "DAV_URL": e.get("CALENDAR_DAV_URL", "http://radicale:5232").rstrip("/"),
         "DAV_USER": e.get("CALENDAR_DAV_USER", ""),
         "DAV_KEY": e.get("CALENDAR_DAV_KEY", ""),
+        # the other people of the house (Zitadel organizations admin and family, role calendar.user):
+        # <dav-user>=<zitadel user id>,... (written by the deploy from OpenBao, never in the repo). The owner is not
+        # listed here: owner_subject of the API application's file is CALENDAR_DAV_USER.
+        "PEOPLE": e.get("CALENDAR_PEOPLE", ""),
+        # the calendar every person reads and writes (empty: off)
+        "FAMILY_NAME": e.get("CALENDAR_FAMILY_NAME", "Famiglia"),
         # what the phone and the Mac are told to use (the page shows it)
         "DAV_PUBLIC_URL": e.get("CALENDAR_DAV_PUBLIC_URL", base + "/dav/"),
         "TIMEZONE": e.get("CALENDAR_TIMEZONE", "Europe/Rome"),
@@ -50,8 +79,13 @@ def check(c):
                 raise ConfigError(f"CALENDAR_{k} must be https")
         if not c["COOKIE_SECURE"]:
             raise ConfigError("CALENDAR_COOKIE_SECURE=0 only together with CALENDAR_OIDC_ALLOW_HTTP=1 (tests)")
-    if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", c["DAV_USER"]):
+    if not USER.fullmatch(c["DAV_USER"]) or c["DAV_USER"] in RESERVED:
         raise ConfigError("CALENDAR_DAV_USER: the CalDAV user of the owner, lowercase (e.g. raoul)")
+    people = parse_people(c["PEOPLE"])
+    if c["DAV_USER"] in people.values():
+        raise ConfigError("CALENDAR_PEOPLE: the owner (CALENDAR_DAV_USER) is not listed again")
+    if len(c["FAMILY_NAME"]) > 60 or any(ch in c["FAMILY_NAME"] for ch in "<>&\x00"):
+        raise ConfigError("CALENDAR_FAMILY_NAME: a short display name")
     if len(c["DAV_KEY"]) < 32:
         raise ConfigError("CALENDAR_DAV_KEY: the key of the backend in Radicale, 32 characters or more")
     if len(c["SESSION_KEY"]) < 32:
